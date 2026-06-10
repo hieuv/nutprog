@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 .python-version
+nrfutil_program_helper_history.json

@@ -255,23 +255,39 @@ def list_devices(auto_install: bool = True) -> list[Device]:
 # Flashing
 # --------------------------------------------------------------------------- #
 def build_program_command(
-    firmware_path: str, serial_number: str | None = None
+    firmware_path: str,
+    serial_number: str | None = None,
+    erase_all: bool = False,
 ) -> list[str]:
     """Build the ``nrfutil device program`` argument list.
 
-    *serial_number* is required when more than one device is connected.
+    *serial_number* is required when more than one device is connected. When
+    *erase_all* is True, ``--options chip_erase_mode=ERASE_ALL`` is added to
+    erase the whole chip before programming.
     """
     command = [NRFUTIL, "device", "program", "--firmware", firmware_path]
+    if erase_all:
+        command += ["--options", "chip_erase_mode=ERASE_ALL"]
+    if serial_number:
+        command += ["--serial-number", str(serial_number)]
+    return command
+
+
+def build_reset_command(serial_number: str | None = None) -> list[str]:
+    """Build the ``nrfutil device reset`` argument list."""
+    command = [NRFUTIL, "device", "reset"]
     if serial_number:
         command += ["--serial-number", str(serial_number)]
     return command
 
 
 def program(
-    firmware_path: str, serial_number: str | None = None
+    firmware_path: str,
+    serial_number: str | None = None,
+    erase_all: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Flash *firmware_path* non-interactively and return the completed process."""
-    command = build_program_command(firmware_path, serial_number)
+    command = build_program_command(firmware_path, serial_number, erase_all)
     # Resolve the executable (handles .cmd/.bat shims) for the direct call.
     command[0] = _resolve_executable()
     try:
@@ -283,21 +299,32 @@ def program(
 def flash_in_terminal(
     firmware_path: str,
     serial_number: str | None = None,
+    erase: bool = False,
+    reset: bool = False,
     title: str = "nrfutil flash",
 ) -> str:
-    """Open a visible console window, run the flash command, and wait for a key.
+    """Open a visible console window, run the flash command(s), and wait for a key.
 
-    The window prints the **exact** command before executing it, shows the exit
-    code, and stays open until the user presses a key. A native **Windows**
-    console is used (via ``cmd.exe``) so this works on Windows and from WSL.
+    Runs ``nrfutil device program`` (optionally with ``--options ERASE_ALL`` when
+    *erase* is set), then, when *reset* is set and the flash succeeded,
+    ``nrfutil device reset``. The window prints each **exact** command before
+    executing it, shows the exit code, and stays open until the user presses a
+    key. A native **Windows** console is used (via ``cmd.exe``) so this works on
+    Windows and from WSL.
 
-    Returns the command line that was launched (for logging).
+    Returns the command line(s) that were launched (for logging).
     """
-    command = build_program_command(firmware_path, serial_number)
-    command_line = " ".join(_quote_win(arg) for arg in command)
-    batch_path = _write_flash_batch(command_line, title)
+    commands = [build_program_command(firmware_path, serial_number, erase)]
+    if reset:
+        commands.append(build_reset_command(serial_number))
+
+    command_lines = [
+        " ".join(_quote_win(arg) for arg in cmd) for cmd in commands
+    ]
+    batch_path = _write_flash_batch(command_lines, title)
     _launch_windows_console(batch_path)
-    return command_line
+    return "\n".join(command_lines)
+
 
 
 def _quote_win(arg: str) -> str:
@@ -307,27 +334,45 @@ def _quote_win(arg: str) -> str:
     return '"' + arg.replace('"', '""') + '"'
 
 
-def _write_flash_batch(command_line: str, title: str) -> str:
-    """Write a temporary .bat that echoes, runs, and pauses. Return its path.
+def _write_flash_batch(command_lines: list[str], title: str) -> str:
+    """Write a temporary .bat that echoes, runs each command, and pauses.
 
-    The batch file echoes the exact command first, so the user can always see
-    what is being executed even though it runs from a temporary file.
+    The batch file echoes every command first, so the user can always see what
+    is being executed even though it runs from a temporary file. Commands run in
+    order and stop early if one fails (so e.g. a reset is skipped after a failed
+    flash). Returns the path to the batch file.
     """
-    content = (
-        "@echo off\r\n"
-        f"title {title}\r\n"
-        "echo ===============================================================\r\n"
-        "echo  Flash command:\r\n"
-        f"echo     {command_line}\r\n"
-        "echo ===============================================================\r\n"
-        "echo.\r\n"
-        f"{command_line}\r\n"
-        "echo.\r\n"
-        "echo [nrfutil exited with code %ERRORLEVEL%]\r\n"
-        "echo.\r\n"
-        "echo Press any key to close this window . . .\r\n"
-        "pause >nul\r\n"
-    )
+    bar = "=" * 63
+    lines = [
+        "@echo off",
+        f"title {title}",
+        f"echo {bar}",
+        "echo  Commands to run:",
+    ]
+    for command_line in command_lines:
+        lines.append(f"echo     {command_line}")
+    lines.append(f"echo {bar}")
+    lines.append("echo.")
+
+    for command_line in command_lines:
+        lines.append(f"echo Running: {command_line}")
+        lines.append(command_line)
+        lines.append("if errorlevel 1 goto :failed")
+        lines.append("echo.")
+
+    lines += [
+        "echo [Done - all commands succeeded]",
+        "goto :end",
+        ":failed",
+        "echo.",
+        "echo [A command failed - exit code %ERRORLEVEL%]",
+        ":end",
+        "echo.",
+        "echo Press any key to close this window . . .",
+        "pause >nul",
+    ]
+    content = "\r\n".join(lines) + "\r\n"
+
     fd, path = tempfile.mkstemp(prefix="nrf_flash_", suffix=".bat")
     with os.fdopen(fd, "w", encoding="ascii", errors="replace", newline="") as handle:
         handle.write(content)
