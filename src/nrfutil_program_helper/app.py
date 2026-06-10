@@ -427,7 +427,7 @@ class FlashApp(tk.Tk):
                 values=(
                     dev.serial_number,
                     dev.product,
-                    dev.board_version,
+                    nrf_flasher.format_board_version(dev.board_version),
                     "; ".join(dev.ports),
                     ", ".join(dev.traits),
                 ),

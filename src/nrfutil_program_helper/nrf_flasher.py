@@ -32,12 +32,15 @@ Notes
 
 from __future__ import annotations
 
+import csv
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 
 #: Executable used for every nrfutil invocation. Override with ``FLASH_NRFUTIL``.
 NRFUTIL = os.environ.get("FLASH_NRFUTIL", "nrfutil")
@@ -59,6 +62,52 @@ _KNOWN_KEYS = ("Product", "Board version", "Ports", "Traits")
 
 # Matches the "Error: nrfutil command `device` not found." message.
 _DEVICE_MISSING_RE = re.compile(r"command\s*`?device`?\s*not\s*found", re.IGNORECASE)
+
+#: CSV file (next to this module) mapping a PCA board number to its sales name.
+#: Each row is ``PCAxxxxx,<human-readable sales name>``. Users can edit this
+#: file to add new boards without touching the code.
+_BOARD_MAPPING_FILE = "dk_mapping.csv"
+
+#: Matches a PCA board number (e.g. ``PCA10056``) anywhere in a string.
+_PCA_RE = re.compile(r"PCA\d+", re.IGNORECASE)
+
+
+@lru_cache(maxsize=1)
+def _load_board_mapping() -> dict[str, str]:
+    """Load the ``PCAxxxxx -> sales name`` mapping from :data:`_BOARD_MAPPING_FILE`.
+
+    Returns an empty mapping if the file is missing or unreadable, so a missing
+    CSV simply means "no friendly names" rather than a crash.
+    """
+    mapping: dict[str, str] = {}
+    path = Path(__file__).with_name(_BOARD_MAPPING_FILE)
+    try:
+        with open(path, newline="", encoding="utf-8") as handle:
+            for row in csv.reader(handle):
+                if len(row) >= 2 and row[0].strip():
+                    mapping[row[0].strip().upper()] = row[1].strip()
+    except OSError:
+        pass  # no mapping available; callers fall back to the raw value
+    return mapping
+
+
+def format_board_version(board_version: str) -> str:
+    """Return ``<sales name> (PCAxxxxx)`` when the board is known, else as-is.
+
+    The PCA number is extracted from *board_version* and looked up in
+    :func:`_load_board_mapping`. If there is no match (unknown board or missing
+    CSV), the original *board_version* string is returned unchanged.
+    """
+    if not board_version:
+        return board_version
+    match = _PCA_RE.search(board_version)
+    if match:
+        pca = match.group(0).upper()
+        name = _load_board_mapping().get(pca)
+        if name:
+            return f"{name} ({pca})"
+    return board_version
+
 
 
 # --------------------------------------------------------------------------- #
@@ -108,7 +157,7 @@ class Device:
         if self.product:
             parts.append(self.product)
         if self.board_version:
-            parts.append(self.board_version)
+            parts.append(format_board_version(self.board_version))
         if self.ports:
             parts.append("ports: " + ", ".join(self.ports))
         return " | ".join(parts)
