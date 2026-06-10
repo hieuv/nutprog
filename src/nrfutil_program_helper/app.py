@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import tkinter as tk
+from functools import partial
 from pathlib import Path
 from tkinter import messagebox, ttk
 
 from . import nrf_flasher, wsl_utils
+from .filebrowser import (
+    FileBrowser,
+    FileSystemBackend,
+    LocalFileSystem,
+    Shortcut,
+    shorten_path,
+)
 from .nrf_flasher import Device
 
 #: Browser modes shown as tabs.
@@ -17,14 +24,11 @@ MODE_WSL = "WSL"
 MODE_WINDOWS = "Windows"
 
 #: Quick-jump locations offered per mode. The ``~`` entry is resolved to the
-#: real home directory at click time (see :meth:`FlashApp._goto`).
+#: real home directory at click time by the browser backend.
 QUICK_LOCATIONS = {
     MODE_WSL: ["~", "/home", "/", "/mnt", "/tmp", "/opt"],
     MODE_WINDOWS: ["~", "C:\\", "C:\\work"],
 }
-
-#: How long (ms) a type-ahead search buffer persists before resetting.
-TYPEAHEAD_TIMEOUT_MS = 800
 
 #: Name of the file storing recent searched paths (kept next to the
 #: executable when frozen, otherwise next to main.py at the project root).
@@ -93,54 +97,36 @@ def _push_history(
     return [{"path": path, "mode": mode}, *kept][:HISTORY_LIMIT]
 
 
-def _shorten_path(path: str, max_len: int = 24) -> str:
-    """Shorten *path* for display, keeping the trailing (most useful) part.
+class WslFileSystem(FileSystemBackend):
+    """A :class:`FileSystemBackend` that browses a WSL distro via ``wsl.exe``."""
 
-    Long paths are collapsed to ``…/parent/leaf`` form so the button stays
-    compact; the full path is still available via a tooltip.
-    """
-    if len(path) <= max_len:
-        return path
-    parts = path.replace("\\", "/").rstrip("/").split("/")
-    tail = "/".join(parts[-2:]) if len(parts) >= 2 else parts[-1]
-    short = "…/" + tail
-    if len(short) > max_len:
-        short = "…" + tail[-(max_len - 1):]
-    return short
+    default_root = "/"
 
+    def list_dir(self, path: str) -> tuple[list[str], list[str]]:
+        return wsl_utils.list_dir(path)
 
-class _Tooltip:
-    """Minimal hover tooltip for a widget."""
+    def join(self, parent: str, name: str) -> str:
+        return wsl_utils.join_path(parent, name)
 
-    def __init__(self, widget: tk.Widget, text: str) -> None:
-        self._widget = widget
-        self._text = text
-        self._tip: tk.Toplevel | None = None
-        widget.bind("<Enter>", self._show, add="+")
-        widget.bind("<Leave>", self._hide, add="+")
+    def parent(self, path: str) -> str | None:
+        path = path.strip()
+        if not path or path == "/":
+            return None
+        parent = path.rstrip("/").rsplit("/", 1)[0]
+        return parent or "/"
 
-    def _show(self, _event: object) -> None:
-        if self._tip is not None:
-            return
-        x = self._widget.winfo_rootx() + 10
-        y = self._widget.winfo_rooty() + self._widget.winfo_height() + 4
-        self._tip = tk.Toplevel(self._widget)
-        self._tip.wm_overrideredirect(True)
-        self._tip.wm_geometry(f"+{x}+{y}")
-        tk.Label(
-            self._tip,
-            text=self._text,
-            background="#ffffe0",
-            relief="solid",
-            borderwidth=1,
-            padx=4,
-            pady=2,
-        ).pack()
+    def home(self) -> str:
+        return wsl_utils.home_dir()
 
-    def _hide(self, _event: object) -> None:
-        if self._tip is not None:
-            self._tip.destroy()
-            self._tip = None
+    def breadcrumb_segments(self, path: str) -> list[tuple[str, str]]:
+        segments = [("/", "/")]
+        acc = ""
+        for name in path.strip("/").split("/"):
+            if not name:
+                continue
+            acc = acc + "/" + name
+            segments.append((name, acc))
+        return segments
 
 
 class FlashApp(tk.Tk):
@@ -151,30 +137,18 @@ class FlashApp(tk.Tk):
         self.minsize(520, 520)
 
         self._selected = tk.StringVar(value="")
+        # Mode (WSL/Windows) that produced the selected .hex, so its path can
+        # be converted to a Windows path for nrfutil at flash time.
+        self._selected_mode = MODE_WSL
         # Flash option toggles (enabled by default).
         self._erase_var = tk.BooleanVar(value=True)
         self._reset_var = tk.BooleanVar(value=True)
-        # Last searched path/mode, restored from the history file.
+        # Recent searches, restored from the history file.
         self._history = load_history()
-        # Per-mode browser trees, populated in _build_ui.
-        self._trees: dict[str, ttk.Treeview] = {}
-        # Per-mode breadcrumb bars (ancestors of the current root folder).
-        self._crumbs: dict[str, ttk.Frame] = {}
-        # Per-mode path entry boxes and quick-location button bars. The active
-        # tab's widgets are mirrored to self.path_entry / self.quick_frame.
-        self._path_entries: dict[str, ttk.Entry] = {}
-        self._quick_frames: dict[str, ttk.Frame] = {}
-        # Per-mode navigation back-stack and current root, plus Back buttons,
-        # so a mis-click can be undone.
-        self._back_stacks: dict[str, list[str]] = {}
-        self._forward_stacks: dict[str, list[str]] = {}
-        self._current_root: dict[str, str] = {}
-        self._back_buttons: dict[str, ttk.Button] = {}
-        self._forward_buttons: dict[str, ttk.Button] = {}
-        # Type-ahead search state (shared; the active tree owns the focus).
-        self._typeahead_buffer = ""
-        self._typeahead_after: str | None = None
+        # One reusable file browser per mode.
+        self._browsers: dict[str, FileBrowser] = {}
         self._build_ui()
+        self._refresh_shortcuts()
 
     # ----- UI construction -------------------------------------------------
     def _build_ui(self) -> None:
@@ -205,14 +179,28 @@ class FlashApp(tk.Tk):
         self.output.pack(fill="both", expand=True, padx=6, pady=6)
         self.output.configure(state="disabled")
 
-        # Browser tabs: one tree per mode (WSL / Windows).
+        # Browser tabs: one reusable FileBrowser per mode (WSL / Windows).
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True, **pad)
+        backends: dict[str, FileSystemBackend] = {
+            MODE_WSL: WslFileSystem(),
+            MODE_WINDOWS: LocalFileSystem(default_root="C:\\"),
+        }
+        initial = {MODE_WSL: "/home", MODE_WINDOWS: "C:\\"}
         for mode in (MODE_WSL, MODE_WINDOWS):
-            self._trees[mode] = self._build_browser_tab(mode)
-        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
-        # Mirror the initially-selected tab's path entry / quick bar.
-        self._sync_active_widgets()
+            browser = FileBrowser(
+                self.notebook,
+                backends[mode],
+                path_label=f"{mode} path:",
+                quick_locations=QUICK_LOCATIONS[mode],
+                initial_path=initial[mode],
+                action_text="Search this folder for .hex files",
+                on_action=partial(self._on_browser_action, mode),
+                on_activate=partial(self._on_browser_activate, mode),
+                on_select=partial(self._on_browser_select, mode),
+            )
+            self.notebook.add(browser, text=mode)
+            self._browsers[mode] = browser
 
         # Results (scrollable radio button list)
         results_frame = ttk.LabelFrame(self, text=".hex files")
@@ -247,80 +235,8 @@ class FlashApp(tk.Tk):
             "WSL" if wsl_utils.is_wsl() else "Linux"
         )
         self._log(f"Environment detected: {env}")
-        self._rebuild_quick_buttons()
 
-    def _build_browser_tab(self, mode: str) -> ttk.Treeview:
-        """Create a file-browser tab for *mode* and return its tree widget."""
-        frame = ttk.Frame(self.notebook)
-        self.notebook.add(frame, text=mode)
-
-        # Path entry row (per tab): label, editable path, Browse button.
-        top = ttk.Frame(frame)
-        top.pack(side="top", fill="x", padx=2, pady=(2, 0))
-        back = ttk.Button(
-            top, text="\u2190 Back", width=8,
-            command=self.go_back, state="disabled",
-        )
-        back.pack(side="left", padx=(0, 2))
-        self._back_buttons[mode] = back
-        self._back_stacks[mode] = []
-        forward = ttk.Button(
-            top, text="Forward \u2192", width=10,
-            command=self.go_forward, state="disabled",
-        )
-        forward.pack(side="left", padx=(0, 6))
-        self._forward_buttons[mode] = forward
-        self._forward_stacks[mode] = []
-        ttk.Label(top, text=f"{mode} path:").pack(side="left")
-        entry = ttk.Entry(top)
-        entry.pack(side="left", fill="x", expand=True, padx=(8, 8))
-        entry.insert(0, "/home" if mode == MODE_WSL else "C:\\")
-        entry.bind("<Return>", lambda _e: self.browse_path())
-        ttk.Button(top, text="Browse", command=self.browse_path).pack(side="left")
-        self._path_entries[mode] = entry
-
-        # Quick-location buttons (rebuilt whenever the active tab changes).
-        quick = ttk.Frame(frame)
-        quick.pack(side="top", fill="x", padx=2, pady=(4, 0))
-        self._quick_frames[mode] = quick
-
-        # Breadcrumb bar: stays visible above the (scrolling) tree so the
-        # current folder's ancestors are always in view. Clicking a segment
-        # re-roots the tree at that ancestor.
-        crumbs = ttk.Frame(frame)
-        crumbs.pack(side="top", fill="x", padx=2, pady=(2, 0))
-        self._crumbs[mode] = crumbs
-
-        # Full-width search button spanning the bottom of the tree view.
-        ttk.Button(
-            frame,
-            text="Search this folder for .hex files",
-            command=self.search,
-        ).pack(side="bottom", fill="x", padx=2, pady=(4, 2))
-
-        tree = ttk.Treeview(frame, show="tree", selectmode="browse")
-        tree_scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=tree_scroll.set)
-        tree.pack(side="left", fill="both", expand=True)
-        tree_scroll.pack(side="right", fill="y")
-
-        tree.bind("<<TreeviewOpen>>", self._on_tree_open)
-        tree.bind("<<TreeviewSelect>>", self._on_tree_select)
-        tree.bind("<Double-1>", self._on_tree_double)
-        # Keyboard browsing: Enter opens a folder / flashes a .hex, Backspace
-        # steps up a level, Alt+Left/Right mirror the Back/Forward buttons.
-        # (Up/Down to move, Left/Right to collapse/expand, and type-ahead are
-        # provided natively by ttk.Treeview.)
-        tree.bind("<Return>", self._on_tree_return)
-        tree.bind("<KP_Enter>", self._on_tree_return)
-        tree.bind("<BackSpace>", self._on_tree_backspace)
-        tree.bind("<Alt-Left>", lambda _e: (self.go_back(), "break")[1])
-        tree.bind("<Alt-Right>", lambda _e: (self.go_forward(), "break")[1])
-        # Type-ahead: jump to rows by typing their name (with a reset timeout).
-        tree.bind("<Key>", self._on_tree_key)
-        return tree
-
-    # ----- Mode helpers ----------------------------------------------------
+    # ----- Mode / browser helpers ------------------------------------------
     def _active_mode(self) -> str:
         """Return the mode of the currently selected browser tab."""
         try:
@@ -328,433 +244,57 @@ class FlashApp(tk.Tk):
         except tk.TclError:
             return MODE_WSL
 
-    def _active_tree(self) -> ttk.Treeview:
-        return self._trees[self._active_mode()]
+    def _active_browser(self) -> FileBrowser:
+        return self._browsers[self._active_mode()]
 
-    def _sync_active_widgets(self) -> None:
-        """Point self.path_entry / self.quick_frame at the active tab's widgets."""
-        mode = self._active_mode()
-        self.path_entry = self._path_entries[mode]
-        self.quick_frame = self._quick_frames[mode]
+    def _refresh_shortcuts(self) -> None:
+        """Push recent-search history into each browser as shortcut buttons."""
+        for mode, browser in self._browsers.items():
+            shortcuts = [
+                Shortcut(shorten_path(entry["path"]), entry["path"])
+                for entry in self._history
+                if entry.get("mode") == mode
+            ]
+            browser.set_shortcuts(shortcuts)
 
-    def _on_tab_changed(self, _event: object) -> None:
-        self._sync_active_widgets()
-        self._rebuild_quick_buttons()
-        self._update_nav_buttons()
+    # ----- Browser callbacks -----------------------------------------------
+    def _on_browser_action(self, mode: str, path: str) -> None:
+        """The browser's "Search this folder" button was clicked."""
+        self.search(mode, path)
 
-    def _rebuild_quick_buttons(self) -> None:
-        """Recreate the quick-location buttons for the active mode."""
-        for child in self.quick_frame.winfo_children():
-            child.destroy()
-        ttk.Label(self.quick_frame, text="Go to:").pack(side="left", padx=(0, 4))
-        for location in QUICK_LOCATIONS.get(self._active_mode(), []):
-            ttk.Button(
-                self.quick_frame,
-                text=location,
-                width=max(3, len(location) + 1),
-                command=lambda loc=location: self._goto(loc),
-            ).pack(side="left", padx=2)
+    def _on_browser_select(self, mode: str, path: str, is_dir: bool) -> None:
+        """A tree node was selected; enable flashing for .hex files."""
+        if not is_dir and path.lower().endswith(".hex"):
+            self._set_selected(path, mode)
 
-        # Buttons for the recent searches that match this mode.
-        for entry in self._history:
-            if entry.get("mode") != self._active_mode():
-                continue
-            hist_path = entry["path"]
-            button = ttk.Button(
-                self.quick_frame,
-                text=_shorten_path(hist_path),
-                command=lambda loc=hist_path: self._goto(loc),
-            )
-            button.pack(side="left", padx=(8, 2))
-            _Tooltip(button, hist_path)
+    def _on_browser_activate(self, mode: str, path: str) -> None:
+        """A file was double-clicked / Enter-pressed; flash .hex files."""
+        if path.lower().endswith(".hex"):
+            self._set_selected(path, mode)
+            self.flash()
 
-    def _goto(self, location: str) -> None:
-        """Resolve a quick-location, put it in the entry box, and browse it."""
-        if location == "~":
-            if self._active_mode() == MODE_WSL:
-                try:
-                    location = wsl_utils.home_dir()
-                except Exception as exc:  # noqa: BLE001 - surface to the user
-                    messagebox.showerror("Go to failed", str(exc))
-                    return
-            else:
-                location = os.path.expanduser("~")
-        self.path_entry.delete(0, "end")
-        self.path_entry.insert(0, location)
-        self.browse_path()
+    def _set_selected(self, path: str, mode: str) -> None:
+        """Record *path* (discovered in *mode*) as the firmware to flash."""
+        self._selected.set(path)
+        self._selected_mode = mode
+        self.flash_button.configure(state="normal")
 
-    # ----- Filesystem dispatch (mode-aware) --------------------------------
-    def _list_dir(self, path: str) -> tuple[list[str], list[str]]:
-        if self._active_mode() == MODE_WSL:
-            return wsl_utils.list_dir(path)
-        return _local_list_dir(path)
-
-    def _list_hex(self, path: str) -> list[str]:
-        if self._active_mode() == MODE_WSL:
+    # ----- Filesystem helpers ----------------------------------------------
+    def _list_hex(self, mode: str, path: str) -> list[str]:
+        if mode == MODE_WSL:
             return wsl_utils.list_hex_files(path)
         return _local_list_hex(path)
 
-    def _join(self, parent: str, name: str) -> str:
-        if self._active_mode() == MODE_WSL:
-            return wsl_utils.join_path(parent, name)
-        return str(Path(parent) / name)
-
-    def _to_windows_path(self, path: str) -> str:
+    def _to_windows_path(self, mode: str, path: str) -> str:
         # Windows-mode paths are already Windows paths; WSL paths need mapping.
-        if self._active_mode() == MODE_WSL:
+        if mode == MODE_WSL:
             return wsl_utils.to_windows_path(path)
         return path
 
-    def _parent_path(self, path: str) -> str | None:
-        """Return the parent directory of *path*, or None if it is the root."""
-        path = path.strip()
-        if not path:
-            return None
-        if self._active_mode() == MODE_WSL:
-            if path == "/":
-                return None
-            parent = path.rstrip("/").rsplit("/", 1)[0]
-            return parent or "/"
-        # Windows mode.
-        p = Path(path)
-        parent = p.parent
-        if parent == p:  # already a drive root like C:\
-            return None
-        return str(parent)
-
-    # ----- Tree browser ----------------------------------------------------
-    def browse_path(self, record_history: bool = True) -> None:
-        """(Re)load the active tree rooted at the path in the entry box.
-
-        When *record_history* is true and this changes the root, the previous
-        root is pushed onto the back-stack so it can be restored via Back.
-        """
-        mode = self._active_mode()
-        tree = self._active_tree()
-        root_path = self.path_entry.get().strip()
-        if not root_path:
-            root_path = "/" if mode == MODE_WSL else "C:\\"
-
-        # Remember where we came from so a mis-navigation can be undone.
-        previous = self._current_root.get(mode)
-        if record_history and previous is not None and previous != root_path:
-            self._back_stacks[mode].append(previous)
-            # A brand-new navigation invalidates the forward history.
-            self._forward_stacks[mode].clear()
-        self._current_root[mode] = root_path
-        self._update_nav_buttons()
-
-        # Clear selection/focus first so deleting items cannot fire a
-        # <<TreeviewSelect>> on a stale (about-to-be-deleted) item.
-        tree.selection_remove(tree.selection())
-        tree.focus("")
-        tree.delete(*tree.get_children())
-
-        # A ".." entry at the very top to step up one level (when not at root).
-        parent = self._parent_path(root_path)
-        if parent is not None:
-            tree.insert(
-                "",
-                "end",
-                text=f".. ({parent})",
-                values=(parent,),
-                tags=("updir",),
-            )
-
-        iid = tree.insert(
-            "", "end", text=root_path, values=(root_path,), tags=("dir",)
-        )
-        try:
-            self._load_children(tree, iid)
-            tree.item(iid, open=True)
-        except Exception as exc:  # noqa: BLE001 - surface any error to the user
-            messagebox.showerror("Browse failed", str(exc))
-            self._log(f"Browse failed: {exc}")
-        self._update_breadcrumb(root_path)
-
-        # Give the tree keyboard focus and highlight a starting row so arrow
-        # keys, Enter and Backspace work immediately after any navigation
-        # (otherwise focus stays on the button/entry that triggered it).
-        tree.focus_set()
-        tree.focus(iid)
-        tree.selection_set(iid)
-        tree.see(iid)
-
-    def _update_breadcrumb(self, root_path: str) -> None:
-        """Rebuild the breadcrumb bar to show the ancestors of *root_path*."""
-        mode = self._active_mode()
-        bar = self._crumbs.get(mode)
-        if bar is None:
-            return
-        for child in bar.winfo_children():
-            child.destroy()
-        ttk.Label(bar, text="In:").pack(side="left", padx=(0, 4))
-        for label, full in self._breadcrumb_segments(root_path, mode):
-            ttk.Button(
-                bar,
-                text=label,
-                width=max(2, len(label) + 1),
-                command=lambda p=full: self._reroot(p),
-            ).pack(side="left", padx=1)
-
-    @staticmethod
-    def _breadcrumb_segments(path: str, mode: str) -> list[tuple[str, str]]:
-        """Split *path* into ``(label, full_path)`` ancestor segments."""
-        if mode == MODE_WINDOWS:
-            norm = path.replace("/", "\\").rstrip("\\")
-            parts = norm.split("\\")
-            if not parts or not parts[0]:
-                return [("\\", "\\")]
-            drive = parts[0] + "\\"  # e.g. "C:\"
-            segments = [(drive, drive)]
-            acc = parts[0]
-            for name in parts[1:]:
-                if not name:
-                    continue
-                acc = acc + "\\" + name
-                segments.append((name, acc))
-            return segments
-        # POSIX (WSL/Linux): always start from root "/".
-        segments = [("/", "/")]
-        acc = ""
-        for name in path.strip("/").split("/"):
-            if not name:
-                continue
-            acc = acc + "/" + name
-            segments.append((name, acc))
-        return segments
-
-    def _reroot(self, path: str) -> None:
-        """Make *path* the new top-level folder of the active tree."""
-        self.path_entry.delete(0, "end")
-        self.path_entry.insert(0, path)
-        self.browse_path()
-
-    def go_back(self) -> None:
-        """Return to the previous folder on the active tab's back-stack."""
-        mode = self._active_mode()
-        stack = self._back_stacks.get(mode) or []
-        if not stack:
-            return
-        # Push the current root onto the forward stack before stepping back.
-        current = self._current_root.get(mode)
-        if current is not None:
-            self._forward_stacks[mode].append(current)
-        previous = stack.pop()
-        self.path_entry.delete(0, "end")
-        self.path_entry.insert(0, previous)
-        # Don't record this move, or Back would just bounce between two folders.
-        self.browse_path(record_history=False)
-
-    def go_forward(self) -> None:
-        """Re-apply a folder undone by Back, from the forward-stack."""
-        mode = self._active_mode()
-        stack = self._forward_stacks.get(mode) or []
-        if not stack:
-            return
-        # Stepping forward should make the current root reachable via Back again.
-        current = self._current_root.get(mode)
-        if current is not None:
-            self._back_stacks[mode].append(current)
-        nxt = stack.pop()
-        self.path_entry.delete(0, "end")
-        self.path_entry.insert(0, nxt)
-        self.browse_path(record_history=False)
-
-    def _update_nav_buttons(self) -> None:
-        """Enable/disable the active tab's Back/Forward buttons."""
-        mode = self._active_mode()
-        back = self._back_buttons.get(mode)
-        if back is not None:
-            back.configure(
-                state="normal" if self._back_stacks.get(mode) else "disabled"
-            )
-        forward = self._forward_buttons.get(mode)
-        if forward is not None:
-            forward.configure(
-                state="normal" if self._forward_stacks.get(mode) else "disabled"
-            )
-
-    def _node_path(self, tree: ttk.Treeview, iid: str) -> str:
-        values = tree.item(iid, "values")
-        return values[0] if values else ""
-
-    def _load_children(self, tree: ttk.Treeview, iid: str) -> None:
-        """Populate the children of a tree node, once."""
-        if "loaded" in tree.item(iid, "tags"):
-            return
-        path = self._node_path(tree, iid)
-        dirs, files = self._list_dir(path)
-
-        for name in dirs:
-            child_path = self._join(path, name)
-            child = tree.insert(
-                iid, "end", text=name + "/", values=(child_path,), tags=("dir",)
-            )
-            # Placeholder so the expand arrow appears; replaced on open.
-            tree.insert(child, "end", text="…", values=("",))
-
-        for name in files:
-            child_path = self._join(path, name)
-            tree.insert(iid, "end", text=name, values=(child_path,))
-
-        # Preserve any existing tags (e.g. "dir") and mark as loaded.
-        existing = tuple(t for t in tree.item(iid, "tags") if t != "loaded")
-        tree.item(iid, tags=existing + ("loaded",))
-
-
-    def _on_tree_open(self, event: object) -> None:
-        tree = event.widget  # type: ignore[attr-defined]
-        iid = tree.focus()
-        if not iid or "loaded" in tree.item(iid, "tags"):
-            return
-        # Remove the placeholder, then lazily load real children.
-        for child in tree.get_children(iid):
-            tree.delete(child)
-        try:
-            self._load_children(tree, iid)
-        except Exception as exc:  # noqa: BLE001 - surface any error to the user
-            self._log(f"Failed to open {self._node_path(tree, iid)}: {exc}")
-
-    def _on_tree_select(self, event: object) -> None:
-        tree = event.widget  # type: ignore[attr-defined]
-        iid = tree.focus()
-        path = self._node_path(tree, iid)
-        if not path:
-            return
-        # Mirror the selected node's path into the entry box.
-        self.path_entry.delete(0, "end")
-        self.path_entry.insert(0, path)
-        # If it's a .hex file, make it directly flashable.
-        if path.lower().endswith(".hex"):
-            self._selected.set(path)
-            self.flash_button.configure(state="normal")
-
-    def _on_tree_double(self, event: object) -> str:
-        tree = event.widget  # type: ignore[attr-defined]
-        iid = tree.focus()
-        # Always return "break" so Tk's built-in double-click handler does not
-        # also run its expand/collapse on items we may have just rebuilt during
-        # a reroot, which would corrupt the tree state.
-        self._activate_node(tree, iid)
-        return "break"
-
-    def _activate_node(self, tree: ttk.Treeview, iid: str) -> None:
-        """Open a folder (re-root) or flash a .hex file for *iid*."""
-        tags = tree.item(iid, "tags")
-        path = self._node_path(tree, iid)
-        if not path:
-            return
-        # ".." or a folder: re-root the tree at that path.
-        if "updir" in tags or "dir" in tags:
-            self._reroot(path)
-            return
-        # A .hex file: flash it.
-        if path.lower().endswith(".hex"):
-            self.flash()
-
-    def _on_tree_return(self, event: object) -> str:
-        """Enter key: activate the focused node (open folder / flash .hex)."""
-        tree = event.widget  # type: ignore[attr-defined]
-        self._activate_node(tree, tree.focus())
-        return "break"
-
-    def _on_tree_backspace(self, event: object) -> str:
-        """Backspace key: step up to the parent of the current root folder."""
-        mode = self._active_mode()
-        current = self._current_root.get(mode)
-        parent = self._parent_path(current) if current else None
-        if parent is not None:
-            self._reroot(parent)
-        return "break"
-
-    def _on_tree_key(self, event: object) -> str | None:
-        """Type-ahead: select the next row whose name matches typed letters.
-
-        Printable keys accumulate into a buffer that resets after
-        ``TYPEAHEAD_TIMEOUT_MS``. Matching is case-insensitive prefix matching
-        on the row labels (the ``..`` updir row is ignored). Pressing the same
-        single letter repeatedly cycles through all rows starting with it.
-        """
-        char = getattr(event, "char", "")
-        if not char or not char.isprintable() or char in (" ", "\t"):
-            return None  # let non-text keys (arrows, Enter, etc.) behave normally
-
-        tree = event.widget  # type: ignore[attr-defined]
-
-        # Extend the search buffer and (re)arm the reset timer.
-        if self._typeahead_after is not None:
-            self.after_cancel(self._typeahead_after)
-        same_letter = self._typeahead_buffer == char
-        self._typeahead_buffer += char.lower()
-        self._typeahead_after = self.after(
-            TYPEAHEAD_TIMEOUT_MS, self._reset_typeahead
-        )
-
-        match = self._find_typeahead_match(tree, self._typeahead_buffer)
-        # Fallback: a fresh single keystroke that matches nothing as a growing
-        # prefix should still jump/cycle on that one letter.
-        if match is None and len(self._typeahead_buffer) > 1:
-            self._typeahead_buffer = char.lower()
-            match = self._find_typeahead_match(tree, self._typeahead_buffer)
-
-        if match is not None:
-            cycle = same_letter and len(self._typeahead_buffer) == 1
-            target = self._next_typeahead_row(tree, match, cycle)
-            tree.selection_set(target)
-            tree.focus(target)
-            tree.see(target)
-        return "break"
-
-    def _reset_typeahead(self) -> None:
-        self._typeahead_buffer = ""
-        self._typeahead_after = None
-
-    def _find_typeahead_match(
-        self, tree: ttk.Treeview, prefix: str
-    ) -> list[str] | None:
-        """Return matching row iids for *prefix*, or ``None`` if there are none."""
-        matches = [
-            iid
-            for iid in self._browsable_rows(tree)
-            if tree.item(iid, "text").lower().lstrip().startswith(prefix)
-        ]
-        return matches or None
-
-    def _browsable_rows(self, tree: ttk.Treeview) -> list[str]:
-        """All currently-visible content rows, in display order.
-
-        Walks the tree depth-first, descending into expanded (open) folders so
-        type-ahead matches items inside subdirectories you've opened too. The
-        ``..`` updir row is skipped.
-        """
-        rows: list[str] = []
-
-        def walk(parent: str) -> None:
-            for iid in tree.get_children(parent):
-                if "updir" in tree.item(iid, "tags"):
-                    continue
-                rows.append(iid)
-                # Only descend into folders the user has expanded.
-                if tree.item(iid, "open") and tree.get_children(iid):
-                    walk(iid)
-
-        walk("")
-        return rows
-
-    def _next_typeahead_row(
-        self, tree: ttk.Treeview, matches: list[str], cycle: bool
-    ) -> str:
-        """Pick which matching row to select (cycling on repeated single key)."""
-        if cycle and len(matches) > 1:
-            current = tree.focus()
-            if current in matches:
-                return matches[(matches.index(current) + 1) % len(matches)]
-        return matches[0]
-
     # ----- Actions ---------------------------------------------------------
-    def search(self) -> None:
-        path = self.path_entry.get().strip()
+    def search(self, mode: str, path: str) -> None:
+        """List .hex files under *path* (discovered in *mode*) as radio buttons."""
+        path = path.strip()
         for child in self.radio_container.winfo_children():
             child.destroy()
         self._selected.set("")
@@ -765,12 +305,12 @@ class FlashApp(tk.Tk):
             return
 
         # Remember this search for next time and refresh the history buttons.
-        self._history = _push_history(self._history, path, self._active_mode())
+        self._history = _push_history(self._history, path, mode)
         save_history(self._history)
-        self._rebuild_quick_buttons()
+        self._refresh_shortcuts()
 
         try:
-            files = self._list_hex(path)
+            files = self._list_hex(mode, path)
         except Exception as exc:  # noqa: BLE001 - surface any error to the user
             messagebox.showerror("Search failed", str(exc))
             self._log(f"Search failed: {exc}")
@@ -786,15 +326,10 @@ class FlashApp(tk.Tk):
                 text=hex_path,
                 value=hex_path,
                 variable=self._selected,
-                command=self._on_select,
+                command=lambda p=hex_path: self._set_selected(p, mode),
             ).pack(anchor="w", padx=6, pady=2)
 
         self._log(f"Found {len(files)} .hex file(s) under {path}")
-
-    def _on_select(self) -> None:
-        self.flash_button.configure(
-            state="normal" if self._selected.get() else "disabled"
-        )
 
     def flash(self) -> None:
         selected = self._selected.get()
@@ -803,7 +338,7 @@ class FlashApp(tk.Tk):
 
         # nrfutil runs on the Windows host, so it needs the Windows path.
         try:
-            firmware_win_path = self._to_windows_path(selected)
+            firmware_win_path = self._to_windows_path(self._selected_mode, selected)
         except Exception as exc:  # noqa: BLE001 - surface any error to the user
             messagebox.showerror("Flash failed", str(exc))
             self._log(f"Path conversion failed: {exc}")
@@ -936,25 +471,6 @@ class FlashApp(tk.Tk):
         self.output.insert("end", message + "\n")
         self.output.see("end")
         self.output.configure(state="disabled")
-
-
-def _local_list_dir(path: str) -> tuple[list[str], list[str]]:
-    """List immediate children of a local (Windows) directory.
-
-    Returns ``(dirs, files)`` as two sorted lists of child names.
-    """
-    base = Path(path)
-    if not base.exists():
-        raise RuntimeError(f"Path does not exist: {path}")
-    dirs: list[str] = []
-    files: list[str] = []
-    for child in base.iterdir():
-        try:
-            is_dir = child.is_dir()
-        except OSError:
-            continue  # skip entries we cannot stat (permissions, etc.)
-        (dirs if is_dir else files).append(child.name)
-    return sorted(dirs), sorted(files)
 
 
 def _local_list_hex(path: str) -> list[str]:
