@@ -1,0 +1,361 @@
+"""nrf_flasher: a small, self-contained wrapper around the ``nrfutil device`` CLI.
+
+This module is intentionally **UI-agnostic** and has **no third-party
+dependencies**, so it can be reused from any Python project (scripts, other
+GUIs, CI jobs, ...). It only shells out to the ``nrfutil`` executable.
+
+Capabilities
+------------
+* :func:`list_devices` - run ``nrfutil device list`` and parse the output into
+  structured :class:`Device` objects.
+* :func:`ensure_device_command` / :func:`install_device_command` - detect the
+  *"command `device` not found"* error and run ``nrfutil install device``.
+* :func:`build_program_command` - build the ``nrfutil device program`` argument
+  list (pure, no side effects - handy for tests / logging).
+* :func:`program` - run a flash non-interactively and return the result.
+* :func:`flash_in_terminal` - open a **visible console window** that prints the
+  exact command, runs it, and waits for a key press before closing.
+
+Configuration
+-------------
+The name of the executable is taken from the ``FLASH_NRFUTIL`` environment
+variable and defaults to ``"nrfutil"``. When driving the *Windows* ``nrfutil``
+from inside WSL, set ``FLASH_NRFUTIL=nrfutil.exe``.
+
+Notes
+-----
+* The real nrfutil flag is ``--serial-number`` (with a hyphen).
+* :func:`flash_in_terminal` always launches a **Windows** console (via
+  ``cmd.exe``), because nrfutil and the attached debug probe live on the Windows
+  host. It works both on native Windows and from within WSL.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+
+#: Executable used for every nrfutil invocation. Override with ``FLASH_NRFUTIL``.
+NRFUTIL = os.environ.get("FLASH_NRFUTIL", "nrfutil")
+
+
+def _resolve_executable() -> str:
+    """Return the full path to the nrfutil executable.
+
+    On Windows, :mod:`subprocess` (via ``CreateProcess``) only auto-appends
+    ``.exe`` and will *not* find ``.cmd``/``.bat`` shims that are perfectly
+    visible on ``PATH``. :func:`shutil.which` honours ``PATHEXT`` and resolves
+    all of those, so we resolve to an absolute path up front. If resolution
+    fails we fall back to the bare name and let subprocess try.
+    """
+    return shutil.which(NRFUTIL) or NRFUTIL
+
+# Keys emitted by ``nrfutil device list`` for each device block.
+_KNOWN_KEYS = ("Product", "Board version", "Ports", "Traits")
+
+# Matches the "Error: nrfutil command `device` not found." message.
+_DEVICE_MISSING_RE = re.compile(r"command\s*`?device`?\s*not\s*found", re.IGNORECASE)
+
+
+# --------------------------------------------------------------------------- #
+# Errors
+# --------------------------------------------------------------------------- #
+class NrfutilError(RuntimeError):
+    """Base class for all nrfutil-related failures."""
+
+
+class NrfutilNotFound(NrfutilError):
+    """The ``nrfutil`` executable itself could not be found on ``PATH``."""
+
+
+class DeviceCommandMissing(NrfutilError):
+    """The ``device`` sub-command is not installed (run ``nrfutil install device``)."""
+
+
+#: Message shown when the executable cannot be found. It calls out the most
+#: common cause: nrfutil was installed *after* the current process (e.g. the
+#: editor/terminal) started, so the process still has a stale PATH.
+_NOT_FOUND_MESSAGE = (
+    "'{name}' was not found on PATH.\n"
+    "  - If you just installed nrfutil, fully restart this application (close "
+    "all windows/terminals) so it picks up the updated PATH.\n"
+    "  - Otherwise install nrfutil, or set the FLASH_NRFUTIL environment "
+    "variable to the full path of nrfutil(.exe)."
+)
+
+
+# --------------------------------------------------------------------------- #
+# Data model
+# --------------------------------------------------------------------------- #
+@dataclass
+class Device:
+    """A single board reported by ``nrfutil device list``."""
+
+    serial_number: str
+    product: str = ""
+    board_version: str = ""
+    ports: list[str] = field(default_factory=list)
+    traits: list[str] = field(default_factory=list)
+    raw: str = ""
+
+    def describe(self) -> str:
+        """Return a compact human-readable one-liner for this device."""
+        parts = [self.serial_number]
+        if self.product:
+            parts.append(self.product)
+        if self.board_version:
+            parts.append(self.board_version)
+        if self.ports:
+            parts.append("ports: " + ", ".join(self.ports))
+        return " | ".join(parts)
+
+
+# --------------------------------------------------------------------------- #
+# Low-level command runner
+# --------------------------------------------------------------------------- #
+def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run ``nrfutil`` with *args*, capturing text output.
+
+    Raises :class:`NrfutilNotFound` if the executable is missing.
+    """
+    executable = _resolve_executable()
+    try:
+        return subprocess.run(
+            [executable, *args],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise NrfutilNotFound(_NOT_FOUND_MESSAGE.format(name=NRFUTIL)) from exc
+
+
+def _is_device_missing(output: str) -> bool:
+    """True if *output* contains the 'device command not found' error."""
+    return bool(_DEVICE_MISSING_RE.search(output))
+
+
+# --------------------------------------------------------------------------- #
+# device sub-command management
+# --------------------------------------------------------------------------- #
+def install_device_command() -> subprocess.CompletedProcess[str]:
+    """Run ``nrfutil install device``.
+
+    Raises :class:`NrfutilError` on failure.
+    """
+    proc = _run(["install", "device"])
+    if proc.returncode != 0:
+        raise NrfutilError(
+            proc.stderr.strip()
+            or proc.stdout.strip()
+            or "nrfutil install device failed"
+        )
+    return proc
+
+
+def ensure_device_command(auto_install: bool = True) -> None:
+    """Make sure the ``device`` sub-command is available.
+
+    If it is missing and *auto_install* is True, ``nrfutil install device`` is
+    run automatically. Otherwise :class:`DeviceCommandMissing` is raised.
+    """
+    proc = _run(["device", "--help"])
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    if _is_device_missing(combined):
+        if not auto_install:
+            raise DeviceCommandMissing(combined.strip())
+        install_device_command()
+
+
+# --------------------------------------------------------------------------- #
+# Listing / parsing devices
+# --------------------------------------------------------------------------- #
+def parse_device_list(text: str) -> list[Device]:
+    """Parse the raw stdout of ``nrfutil device list`` into :class:`Device`\\ s.
+
+    This is a pure function (no subprocess), which makes it easy to unit-test.
+    """
+    devices: list[Device] = []
+    # Device blocks are separated by blank lines; the trailing
+    # "Supported devices found: N" line forms its own block and is skipped.
+    blocks = re.split(r"\n\s*\n", text.strip())
+    for block in blocks:
+        lines = block.splitlines()
+        if not lines:
+            continue
+        first = lines[0].strip()
+        if not first.isdigit():
+            continue  # not a device block (e.g. the summary line)
+
+        dev = Device(serial_number=first, raw=block)
+        current_key: str | None = None
+        for line in lines[1:]:
+            stripped = line.strip()
+            if not stripped:
+                continue
+
+            matched = next(
+                (key for key in _KNOWN_KEYS if stripped.startswith(key)), None
+            )
+            if matched:
+                current_key = matched
+                value = stripped[len(matched):].strip()
+                if matched == "Product":
+                    dev.product = value
+                elif matched == "Board version":
+                    dev.board_version = value
+                elif matched == "Ports" and value:
+                    dev.ports.append(value)
+                elif matched == "Traits":
+                    dev.traits = _split_csv(value)
+            else:
+                # Continuation line (e.g. extra "Ports" rows).
+                if current_key == "Ports":
+                    dev.ports.append(stripped)
+                elif current_key == "Traits":
+                    dev.traits.extend(_split_csv(stripped))
+        devices.append(dev)
+    return devices
+
+
+def _split_csv(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def list_devices(auto_install: bool = True) -> list[Device]:
+    """Return the list of connected devices.
+
+    Runs ``nrfutil device list``. If the ``device`` sub-command is missing it is
+    installed first (when *auto_install* is True) and the listing is retried.
+    """
+    proc = _run(["device", "list"])
+    combined = f"{proc.stdout}\n{proc.stderr}"
+
+    if _is_device_missing(combined):
+        if not auto_install:
+            raise DeviceCommandMissing(combined.strip())
+        install_device_command()
+        proc = _run(["device", "list"])
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        if _is_device_missing(combined):
+            raise DeviceCommandMissing(
+                "`device` command still unavailable after install."
+            )
+
+    devices = parse_device_list(proc.stdout)
+    if not devices and proc.returncode != 0:
+        raise NrfutilError(combined.strip() or "nrfutil device list failed")
+    return devices
+
+
+# --------------------------------------------------------------------------- #
+# Flashing
+# --------------------------------------------------------------------------- #
+def build_program_command(
+    firmware_path: str, serial_number: str | None = None
+) -> list[str]:
+    """Build the ``nrfutil device program`` argument list.
+
+    *serial_number* is required when more than one device is connected.
+    """
+    command = [NRFUTIL, "device", "program", "--firmware", firmware_path]
+    if serial_number:
+        command += ["--serial-number", str(serial_number)]
+    return command
+
+
+def program(
+    firmware_path: str, serial_number: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Flash *firmware_path* non-interactively and return the completed process."""
+    command = build_program_command(firmware_path, serial_number)
+    # Resolve the executable (handles .cmd/.bat shims) for the direct call.
+    command[0] = _resolve_executable()
+    try:
+        return subprocess.run(command, capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise NrfutilNotFound(_NOT_FOUND_MESSAGE.format(name=NRFUTIL)) from exc
+
+
+def flash_in_terminal(
+    firmware_path: str,
+    serial_number: str | None = None,
+    title: str = "nrfutil flash",
+) -> str:
+    """Open a visible console window, run the flash command, and wait for a key.
+
+    The window prints the **exact** command before executing it, shows the exit
+    code, and stays open until the user presses a key. A native **Windows**
+    console is used (via ``cmd.exe``) so this works on Windows and from WSL.
+
+    Returns the command line that was launched (for logging).
+    """
+    command = build_program_command(firmware_path, serial_number)
+    command_line = " ".join(_quote_win(arg) for arg in command)
+    batch_path = _write_flash_batch(command_line, title)
+    _launch_windows_console(batch_path)
+    return command_line
+
+
+def _quote_win(arg: str) -> str:
+    """Quote an argument for a Windows command line if needed."""
+    if arg and not any(ch in arg for ch in ' \t"'):
+        return arg
+    return '"' + arg.replace('"', '""') + '"'
+
+
+def _write_flash_batch(command_line: str, title: str) -> str:
+    """Write a temporary .bat that echoes, runs, and pauses. Return its path.
+
+    The batch file echoes the exact command first, so the user can always see
+    what is being executed even though it runs from a temporary file.
+    """
+    content = (
+        "@echo off\r\n"
+        f"title {title}\r\n"
+        "echo ===============================================================\r\n"
+        "echo  Flash command:\r\n"
+        f"echo     {command_line}\r\n"
+        "echo ===============================================================\r\n"
+        "echo.\r\n"
+        f"{command_line}\r\n"
+        "echo.\r\n"
+        "echo [nrfutil exited with code %ERRORLEVEL%]\r\n"
+        "echo.\r\n"
+        "echo Press any key to close this window . . .\r\n"
+        "pause >nul\r\n"
+    )
+    fd, path = tempfile.mkstemp(prefix="nrf_flash_", suffix=".bat")
+    with os.fdopen(fd, "w", encoding="ascii", errors="replace", newline="") as handle:
+        handle.write(content)
+    return path
+
+
+def _launch_windows_console(batch_path: str) -> None:
+    """Launch *batch_path* in a new, independent Windows console window."""
+    if os.name == "nt":
+        # cmd /c start "" cmd /c <bat>  -> opens a fresh console window.
+        subprocess.Popen(
+            ["cmd", "/c", "start", "", "cmd", "/c", batch_path],
+            close_fds=True,
+        )
+    else:
+        # From WSL: reach the Windows shell and pass the Windows-style path.
+        win_path = _wsl_to_windows_path(batch_path)
+        subprocess.Popen(
+            ["cmd.exe", "/c", "start", "", "cmd.exe", "/c", win_path],
+            close_fds=True,
+        )
+
+
+def _wsl_to_windows_path(posix_path: str) -> str:
+    """Convert a WSL path to a Windows path using ``wslpath`` (WSL only)."""
+    result = subprocess.run(
+        ["wslpath", "-w", posix_path], capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        raise NrfutilError(result.stderr.strip() or "wslpath conversion failed")
+    return result.stdout.strip()

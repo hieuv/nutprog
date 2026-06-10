@@ -1,0 +1,4 @@
+# No third-party runtime dependencies.
+# The UI uses Tkinter, which ships with the standard CPython installer on
+# Windows. On Linux/WSL install it via your package manager, e.g.:
+#   sudo apt install python3-tk
