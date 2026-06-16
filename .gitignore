@@ -3,3 +3,9 @@ __pycache__/
 *.pyc
 .python-version
 nutprog_history.json
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
