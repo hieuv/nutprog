@@ -1,4 +1,4 @@
-# nrfutil device program Helper
+# nutprog
 
 A small cross-platform (Windows + WSL) desktop app that browses for `.hex`
 firmware files and flashes nRF devices using `nrfutil device program`.
@@ -35,7 +35,7 @@ firmware files and flashes nRF devices using `nrfutil device program`.
 | Flash | `nrfutil device program --firmware <win path> [--serial-number <sn>]` | same |
 
 The environment is auto-detected at runtime
-(see `src/nrfutil_program_helper/wsl_utils.py`).
+(see `src/nutprog/wsl_utils.py`).
 
 ## Requirements
 
@@ -95,7 +95,7 @@ flash_from_wsl/
 ├── run.bat                       # Windows launcher (no PowerShell needed)
 ├── run.ps1                       # Windows launcher (PowerShell)
 ├── run.sh                        # WSL/Linux launcher
-└── src/nrfutil_program_helper/
+└── src/nutprog/
     ├── __init__.py
     ├── app.py                    # Tkinter UI
     ├── nrf_flasher.py            # reusable nrfutil wrapper
@@ -104,11 +104,11 @@ flash_from_wsl/
 
 ## Reusing the flasher
 
-`src/nrfutil_program_helper/nrf_flasher.py` is a standalone, UI-agnostic module
+`src/nutprog/nrf_flasher.py` is a standalone, UI-agnostic module
 with no third-party dependencies. It can be imported elsewhere:
 
 ```python
-from nrfutil_program_helper import nrf_flasher
+from nutprog import nrf_flasher
 
 devices = nrf_flasher.list_devices()
 nrf_flasher.program("C:\\build\\firmware.hex", devices[0].serial_number)
