@@ -67,7 +67,7 @@ _DEVICE_MISSING_RE = re.compile(r"command\s*`?device`?\s*not\s*found", re.IGNORE
 #: row per board: ``PCAxxxxx,<human-readable sales name>``). This is the factory
 #: default only; the app exports it to ``nutprog.json`` where end users can edit
 #: names or add boards without a rebuild. See :func:`default_board_mapping`.
-_BOARD_MAPPING_FILE = "dk_mapping.csv"
+_BOARD_MAPPING_FILE = "nrf_flasher_dk_mapping.csv"
 
 #: Matches a PCA board number (e.g. ``PCA10056``) anywhere in a string.
 _PCA_RE = re.compile(r"PCA\d+", re.IGNORECASE)
