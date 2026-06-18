@@ -37,7 +37,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -64,62 +63,55 @@ _KNOWN_KEYS = ("Product", "Board version", "Ports", "Traits")
 # Matches the "Error: nrfutil command `device` not found." message.
 _DEVICE_MISSING_RE = re.compile(r"command\s*`?device`?\s*not\s*found", re.IGNORECASE)
 
-#: CSV file mapping a PCA board number to its sales name. Each row is
-#: ``PCAxxxxx,<human-readable sales name>``. Users can edit this file to add new
-#: boards without touching the code. When running as a frozen executable, a copy
-#: placed next to the .exe takes precedence over the bundled one, so end users
-#: can update it without a rebuild.
+#: CSV file holding the *built-in* board mapping that ships inside nutprog (a
+#: row per board: ``PCAxxxxx,<human-readable sales name>``). This is the factory
+#: default only; the app exports it to ``nutprog.json`` where end users can edit
+#: names or add boards without a rebuild. See :func:`default_board_mapping`.
 _BOARD_MAPPING_FILE = "dk_mapping.csv"
 
 #: Matches a PCA board number (e.g. ``PCA10056``) anywhere in a string.
 _PCA_RE = re.compile(r"PCA\d+", re.IGNORECASE)
 
 
-def _board_mapping_candidates() -> list[Path]:
-    """Return the paths to search for the board-mapping CSV, in priority order."""
-    candidates: list[Path] = []
-    if getattr(sys, "frozen", False):
-        # 1) User-editable copy next to the executable.
-        candidates.append(Path(sys.executable).resolve().parent / _BOARD_MAPPING_FILE)
-    # 2) The copy shipped alongside this module (source tree or PyInstaller bundle).
-    candidates.append(Path(__file__).with_name(_BOARD_MAPPING_FILE))
-    return candidates
-
-
 @lru_cache(maxsize=1)
-def _load_board_mapping() -> dict[str, str]:
-    """Load the ``PCAxxxxx -> sales name`` mapping from :data:`_BOARD_MAPPING_FILE`.
+def default_board_mapping() -> dict[str, str]:
+    """Return the built-in ``PCAxxxxx -> sales name`` mapping.
 
-    Returns an empty mapping if the file is missing or unreadable, so a missing
-    CSV simply means "no friendly names" rather than a crash.
+    Read once from the bundled :data:`_BOARD_MAPPING_FILE` (works both from the
+    source tree and from inside a PyInstaller bundle). Returns an empty mapping
+    if the file is missing or unreadable, so callers simply fall back to showing
+    the raw board version rather than crashing.
     """
     mapping: dict[str, str] = {}
-    for path in _board_mapping_candidates():
-        try:
-            with open(path, newline="", encoding="utf-8") as handle:
-                for row in csv.reader(handle):
-                    if len(row) >= 2 and row[0].strip():
-                        mapping[row[0].strip().upper()] = row[1].strip()
-            return mapping  # first readable file wins
-        except OSError:
-            continue  # try the next candidate
-    return mapping  # nothing readable; callers fall back to the raw value
+    path = Path(__file__).with_name(_BOARD_MAPPING_FILE)
+    try:
+        with open(path, newline="", encoding="utf-8") as handle:
+            for row in csv.reader(handle):
+                if len(row) >= 2 and row[0].strip():
+                    mapping[row[0].strip().upper()] = row[1].strip()
+    except OSError:
+        pass  # no built-in mapping available; callers fall back to raw values
+    return mapping
 
 
-
-def format_board_version(board_version: str) -> str:
+def format_board_version(
+    board_version: str, mapping: dict[str, str] | None = None
+) -> str:
     """Return ``<sales name> (PCAxxxxx)`` when the board is known, else as-is.
 
-    The PCA number is extracted from *board_version* and looked up in
-    :func:`_load_board_mapping`. If there is no match (unknown board or missing
-    CSV), the original *board_version* string is returned unchanged.
+    The PCA number is extracted from *board_version* and looked up in *mapping*
+    (defaulting to :func:`default_board_mapping`). If there is no match (unknown
+    board or no mapping), the original *board_version* string is returned
+    unchanged.
     """
     if not board_version:
         return board_version
+    if mapping is None:
+        mapping = default_board_mapping()
     match = _PCA_RE.search(board_version)
     if match:
         pca = match.group(0).upper()
-        name = _load_board_mapping().get(pca)
+        name = mapping.get(pca)
         if name:
             return f"{name} ({pca})"
     return board_version
@@ -167,13 +159,13 @@ class Device:
     traits: list[str] = field(default_factory=list)
     raw: str = ""
 
-    def describe(self) -> str:
+    def describe(self, mapping: dict[str, str] | None = None) -> str:
         """Return a compact human-readable one-liner for this device."""
         parts = [self.serial_number]
         if self.product:
             parts.append(self.product)
         if self.board_version:
-            parts.append(format_board_version(self.board_version))
+            parts.append(format_board_version(self.board_version, mapping))
         if self.ports:
             parts.append("ports: " + ", ".join(self.ports))
         return " | ".join(parts)
