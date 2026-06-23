@@ -1,6 +1,6 @@
 # nutprog
 
-A small cross-platform (Windows + WSL) desktop app that browses for `.hex`
+A desktop app for Windows and WSL that browses for `.hex`
 firmware files and flashes nRF devices using `nrfutil device program`.
 
 1. Browse the filesystem in either **WSL** or **Windows** mode (tabbed).
@@ -56,8 +56,9 @@ The environment is auto-detected at runtime
 ## Download (prebuilt executable)
 
 A standalone Windows executable is published on the
-[Releases](../../releases) page — download `nutprog.exe` and run it. **No Python
-installation is required.**
+[Releases](../../releases) page — download the latest
+`nutprog-<version>-windows-x64.exe` and run it. **No Python installation is
+required.**
 
 - **Windows 64-bit only.** The build targets x64 Windows 10/11. It does **not**
   run on ARM64 Windows, Linux, or macOS — those users should run from source

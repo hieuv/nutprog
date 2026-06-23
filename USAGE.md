@@ -1,7 +1,8 @@
 # nutprog — User Guide (executable)
 
-This guide is for people running the prebuilt **`nutprog.exe`**. You do **not**
-need Python or any developer tools.
+This guide is for people running the prebuilt **nutprog executable** (named like
+`nutprog-<version>-windows-x64.exe`). You do **not** need Python or any developer
+tools.
 
 `nutprog` is a small desktop app that finds `.hex` firmware files and flashes
 them onto nRF devices using Nordic's `nrfutil`.
@@ -24,11 +25,12 @@ them onto nRF devices using Nordic's `nrfutil`.
 
 ## 2. Install & run
 
-1. Download `nutprog.exe` from the project's **Releases** page.
+1. Download the latest `nutprog-<version>-windows-x64.exe` from the project's
+   **Releases** page.
 2. Put it in a normal, **writable** folder (e.g. your Desktop or
    `Documents\nutprog\`) — **not** `C:\Program Files`. On first run it creates a
    `nutprog.json` settings file next to itself.
-3. Double-click `nutprog.exe`.
+3. Double-click the downloaded `.exe`.
 
 ### "Windows protected your PC" (SmartScreen)
 
@@ -97,7 +99,7 @@ folder), the app still runs — it just won't remember your history or edits.
 | "No nRF devices were found" | Check the USB cable and that the debug probe drivers are installed. Try `nrfutil device list` in a terminal. |
 | Board version shows as `PCAxxxxx` only | That board isn't in `board_mapping`. Add it to `nutprog.json` if you like. |
 | SmartScreen blocks the app | Click **More info → Run anyway** (the exe is unsigned). |
-| Settings/history not remembered | The folder isn't writable — move `nutprog.exe` somewhere like your Desktop. |
+| Settings/history not remembered | The folder isn't writable — move the nutprog executable somewhere like your Desktop. |
 | WSL tab is empty / errors | WSL isn't installed or has no distro. Use the **Windows** tab instead. |
 
 ---
