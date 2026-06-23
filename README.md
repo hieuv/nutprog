@@ -11,6 +11,14 @@ firmware files and flashes nRF devices using `nrfutil device program`.
    `nrfutil device program --firmware <PATH> [--serial-number <SERIAL>]` in a
    visible console window that stays open until you press a key.
 
+## Disclaimer
+
+The source code in this project was authored almost entirely by an AI assistant
+(Claude Opus 4.8). The human maintainer's role was limited to providing
+requirements and direction. While the code was AI-generated, this is not a
+disclaimer of responsibility: the project is actively maintained. If you
+encounter a bug, please report it and it will be addressed.
+
 ## Features
 
 - **WSL / Windows tabs** — the file browser works against the WSL filesystem
@@ -44,6 +52,25 @@ The environment is auto-detected at runtime
   automatically via `nrfutil install device` if missing).
 - If you install nrfutil while this app (or the terminal/editor that launched
   it) is already open, **fully restart** it so the updated `PATH` is picked up.
+
+## Download (prebuilt executable)
+
+A standalone Windows executable is published on the
+[Releases](../../releases) page — download `nutprog.exe` and run it. **No Python
+installation is required.**
+
+- **Windows 64-bit only.** The build targets x64 Windows 10/11. It does **not**
+  run on ARM64 Windows, Linux, or macOS — those users should run from source
+  (see [Setup](#setup)).
+- **`nrfutil` is still required** for flashing (it is *not* bundled). Install
+  [nrfutil](https://www.nordicsemi.com/Products/Development-tools/nRF-Util) and
+  make sure it is on your `PATH`. Browsing works without it; flashing does not.
+- **SmartScreen / antivirus.** The executable is unsigned, so Windows SmartScreen
+  may warn about an "unknown publisher." Choose *More info → Run anyway*.
+- **First run** creates a `nutprog.json` settings file next to the executable, so
+  keep it in a writable folder (not `C:\Program Files`).
+
+See [USAGE.md](USAGE.md) for the full end-user guide.
 
 ## Setup
 
