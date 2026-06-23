@@ -113,6 +113,21 @@ Or simply:
 - `FLASH_NRFUTIL` — full path to the `nrfutil` executable, for non-standard
   installs or when it is not on `PATH`.
 
+### Tip: VS Code and serial terminals
+
+If you use VS Code with the Python extension, it auto-activates the `.venv` in
+every new integrated terminal. That activation text can get pasted into
+interactive terminals — including **serial/UART monitors** — and corrupt input.
+To disable it, add this to `.vscode/settings.json`:
+
+```json
+{
+  "python.terminal.activateEnvironment": false
+}
+```
+
+You can still activate the environment manually when you need it.
+
 ## Project layout
 
 ```

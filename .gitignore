@@ -4,6 +4,9 @@ __pycache__/
 .python-version
 nutprog.json
 
+# Editor / IDE
+.vscode/
+
 # PyInstaller build artifacts
 build/
 dist/
